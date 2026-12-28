@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the hello external module against the freshly built GKI tree.
+# Build all external modules under modules/* against the freshly built GKI tree.
 # All comments are kept in English per project convention.
 set -euo pipefail
 
@@ -14,7 +14,6 @@ else
   echo "ERROR: kernel build directory not found (looked in $HERE/kernel and $HERE/../kernel)"
   exit 1
 fi
-MOD_DIR="$HERE/modules/hello"
 OUT_MOD="$ROOT/out-module"
 mkdir -p "$OUT_MOD"
 
@@ -48,14 +47,41 @@ export PATH="$CLANG_DIR:$PATH"
 echo "CLANG_DIR=$CLANG_DIR"
 clang --version | head -n2
 
-echo "== building hello.ko =="
-# CROSS_COMPILE + LLVM_IAS are required so clang targets aarch64 instead of the host.
-make -C "$KSRC" O="$OUTDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-  CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-  CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-  OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-  M="$MOD_DIR" modules
+MODS_DIR="$HERE/modules"
+if [ -f "$MODS_DIR/Makefile" ]; then
+  # Flat single-module layout (modules/Makefile).
+  MOD_DIRS="$MODS_DIR"
+else
+  # Per-module layout: modules/<name>/Makefile.
+  MOD_DIRS=""
+  for d in "$MODS_DIR"/*/; do
+    [ -f "${d}Makefile" ] || continue
+    MOD_DIRS="$MOD_DIRS ${d%/}"
+  done
+fi
 
-cp -v "$MOD_DIR/hello.ko" "$OUT_MOD/hello.ko"
-echo "== hello.ko modinfo =="
-"$CLANG_DIR/llvm-objdump" --section=.modinfo -s "$OUT_MOD/hello.ko" 2>/dev/null | head -n20 || true
+if [ -z "$MOD_DIRS" ]; then
+  echo "ERROR: no module Makefile found under $MODS_DIR"
+  exit 1
+fi
+
+for MOD_DIR in $MOD_DIRS; do
+  echo "== building module: $MOD_DIR =="
+  # CROSS_COMPILE + LLVM_IAS are required so clang targets aarch64 instead of the host.
+  make -C "$KSRC" O="$OUTDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+    CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+    CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+    OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+    M="$MOD_DIR" modules
+  for ko in "$MOD_DIR"/*.ko; do
+    [ -f "$ko" ] || continue
+    cp -v "$ko" "$OUT_MOD/"
+  done
+done
+
+echo "== built modules =="
+ls -l "$OUT_MOD"/*.ko
+for ko in "$OUT_MOD"/*.ko; do
+  echo "== $ko modinfo =="
+  "$CLANG_DIR/llvm-objdump" --section=.modinfo -s "$ko" 2>/dev/null | head -n20 || true
+done
