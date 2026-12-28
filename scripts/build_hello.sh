@@ -49,7 +49,9 @@ echo "CLANG_DIR=$CLANG_DIR"
 clang --version | head -n2
 
 echo "== building hello.ko =="
-make -C "$KSRC" O="$OUTDIR" ARCH=arm64 LLVM=1 \
+# CROSS_COMPILE + LLVM_IAS are required so clang targets aarch64 instead of the host.
+make -C "$KSRC" O="$OUTDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+  CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
   CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
   M="$MOD_DIR" modules
