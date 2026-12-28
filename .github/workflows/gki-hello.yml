@@ -76,9 +76,10 @@ jobs:
           echo "LTO_MODE=$LTO_MODE"
           if [ "$LTO_MODE" = "off" ]; then
             DEF=kernel/common/arch/arm64/configs/gki_defconfig
-            # Disable LTO/CFI to keep the 16GB runner within memory limits.
-            sed -i 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' "$DEF"
-            sed -i 's/^CONFIG_CFI_CLANG=y/# CONFIG_CFI_CLANG is not set/' "$DEF"
+            # Delete LTO/CFI lines entirely: savedefconfig omits defaults, so a
+            # "# ... is not set" comment line would break check_defconfig.
+            sed -i '/^CONFIG_LTO_CLANG_FULL=y/d' "$DEF"
+            sed -i '/^CONFIG_CFI_CLANG=y/d' "$DEF"
             grep -n "LTO\|CFI" "$DEF" || true
           fi
 
