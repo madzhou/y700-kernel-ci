@@ -132,7 +132,12 @@ jobs:
       - name: Build hello external module
         run: |
           set -o pipefail
-          bash scripts/build_hello.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-hello.log"
+          # Accept both repo layouts: scripts/ at root or nested under kernel-ci/.
+          SCRIPT="scripts/build_hello.sh"
+          if [ ! -f "$SCRIPT" ] && [ -f "kernel-ci/scripts/build_hello.sh" ]; then
+            SCRIPT="kernel-ci/scripts/build_hello.sh"
+          fi
+          bash "$SCRIPT" 2>&1 | tee "$GITHUB_WORKSPACE/build-hello.log"
 
       - name: Upload artifacts
         if: always()
