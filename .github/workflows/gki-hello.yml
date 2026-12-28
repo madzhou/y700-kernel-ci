@@ -147,5 +147,5 @@ jobs:
           path: |
             build-gki.log
             build-hello.log
-            out-module/hello.ko
+            out-module/
           if-no-files-found: warn
