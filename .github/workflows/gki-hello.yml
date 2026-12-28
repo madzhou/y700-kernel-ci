@@ -2,6 +2,11 @@ name: gki-5.10-hello
 
 on:
   workflow_dispatch:
+    inputs:
+      lto:
+        description: "LTO mode: off (fits 16GB runner, fast) or full (original GKI, needs swap)"
+        required: false
+        default: "off"
   push:
     branches: [ main, master ]
 
@@ -49,25 +54,61 @@ jobs:
       - name: Pin kernel/common to 5.10.233 (android12-5.10-2025-02)
         run: |
           cd kernel/common
+          # repo managed projects use manifest-specific remotes; fetch the release tag by URL.
+          # Release tag android12-5.10-2025-02_r1 exists in kernel/common (docs: version 5.10.233).
           git fetch --depth 1 https://android.googlesource.com/kernel/common refs/tags/android12-5.10-2025-02_r1 \
             || git fetch --depth 1 https://github.com/aosp-mirror/kernel_common refs/heads/android12-5.10-2025-02
           git checkout --detach FETCH_HEAD
           git log -1 --oneline
           echo "kernelversion=$(make kernelversion 2>/dev/null || echo unknown)"
 
+      - name: Prepare swap and config
+        run: |
+          # Add swap so a heavy LTO link cannot exhaust the 16GB runner RAM.
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -m
+          LTO_MODE="${{ github.event.inputs.lto || 'off' }}"
+          echo "LTO_MODE=$LTO_MODE"
+          if [ "$LTO_MODE" = "off" ]; then
+            DEF=kernel/common/arch/arm64/configs/gki_defconfig
+            # Disable LTO/CFI to keep the 16GB runner within memory limits.
+            sed -i 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' "$DEF"
+            sed -i 's/^CONFIG_CFI_CLANG=y/# CONFIG_CFI_CLANG is not set/' "$DEF"
+            grep -n "LTO\|CFI" "$DEF" || true
+          fi
 
       - name: Build GKI 5.10.233 (aarch64)
         run: |
           set -o pipefail
           cd "$GITHUB_WORKSPACE/kernel"
+          # Heartbeat: print memory and disk every 30s so a long build is visible.
+          ( while true; do
+              echo "[monitor] $(date -u +%H:%M:%S) $(free -m | awk '/Mem:/{print "mem="$3"MB/"$2"MB"}') $(df -h / | awk 'NR==2{print "disk="$5}')"
+              sleep 30
+            done ) &
+          MON=$!
           if [ -f build/build.sh ]; then
-            echo "using build/build.sh"
-            BUILD_CONFIG=common/build.config.gki.aarch64 bash build/build.sh
+            BUILD_DIR="."
+            CFG="common/build.config.gki.aarch64"
           else
-            echo "using common/build/build.sh"
-            cd common
-            BUILD_CONFIG=build.config.gki.aarch64 bash build/build.sh
-          fi 2>&1 | tee "$GITHUB_WORKSPACE/build-gki.log"
+            BUILD_DIR="common"
+            CFG="build.config.gki.aarch64"
+          fi
+          set +e
+          ( cd "$BUILD_DIR" && BUILD_CONFIG="$CFG" bash build/build.sh ) 2>&1 | tee "$GITHUB_WORKSPACE/build-gki.log"
+          RC=$?
+          kill "$MON" 2>/dev/null || true
+          echo "build.sh exit code: $RC"
+          if [ "$RC" -ne 0 ]; then
+            echo "==== tail build-gki.log ===="
+            tail -n 60 "$GITHUB_WORKSPACE/build-gki.log" || true
+            exit "$RC"
+          fi
 
       - name: Build hello external module
         run: |
