@@ -33,17 +33,25 @@
 #include <linux/cred.h>
 #include <linux/atomic.h>
 #include <linux/spinlock.h>
+#include <linux/cpumask.h>
+#include <linux/limits.h>
 #include <trace/hooks/sched.h>
 #include <kernel/sched/sched.h>
 
 static int y700_sa_enable = 1;
 module_param_named(enable, y700_sa_enable, int, 0644);
-static int y700_sa_wake_preempt = 1;
+static int y700_sa_wake_preempt = 0;
 module_param_named(wake_preempt, y700_sa_wake_preempt, int, 0644);
 static int y700_sa_skip_little = 0;
 module_param_named(skip_little, y700_sa_skip_little, int, 0644);
+static int y700_sa_place_mid = 1;
+module_param_named(place_mid, y700_sa_place_mid, int, 0644);
 static int y700_sa_little_nr = 4;
 module_param_named(little_nr, y700_sa_little_nr, int, 0644);
+static int y700_sa_max_cpu = 8;
+module_param_named(max_cpu, y700_sa_max_cpu, int, 0644);
+static int y700_sa_max_big_load = 8;
+module_param_named(max_big_load, y700_sa_max_big_load, int, 0644);
 static int y700_sa_uid_min = 10000;
 module_param_named(uid_min, y700_sa_uid_min, int, 0644);
 
@@ -51,9 +59,12 @@ static atomic64_t st_ux_wake = ATOMIC64_INIT(0);
 static atomic64_t st_ux_preempt = ATOMIC64_INIT(0);
 static atomic64_t st_ux_nopreempt = ATOMIC64_INIT(0);
 static atomic64_t st_skip_mig = ATOMIC64_INIT(0);
+static atomic64_t st_ux_rq = ATOMIC64_INIT(0);
+static atomic64_t st_ux_rq_moved = ATOMIC64_INIT(0);
 
 static int ret_cpw = -EINVAL;
 static int ret_cmt = -EINVAL;
+static int ret_strq = -EINVAL;
 
 static bool y700_sa_is_ux(struct task_struct *p)
 {
@@ -124,16 +135,84 @@ static void y700_sa_rvh_can_migrate_task(void *data, struct task_struct *p,
 	atomic64_inc(&st_skip_mig);
 }
 
+/* Pick the least loaded mid/prime cpu allowed for @p.  Called from
+ * select_task_rq_fair with p->pi_lock held (no rq lock), so the load reading
+ * is intentionally racy: it only biases placement. */
+static int y700_sa_pick_big_cpu(struct task_struct *p, int prev_cpu)
+{
+	int cpu, max_cpu = READ_ONCE(y700_sa_max_cpu);
+	int best = -1, best_load = INT_MAX;
+	int prev_load = INT_MAX;
+
+	if (prev_cpu >= READ_ONCE(y700_sa_little_nr) && prev_cpu < max_cpu &&
+	    cpumask_test_cpu(prev_cpu, p->cpus_ptr))
+		prev_load = (int)cpu_rq(prev_cpu)->cfs.h_nr_running;
+
+	for (cpu = READ_ONCE(y700_sa_little_nr); cpu < max_cpu; cpu++) {
+		int load;
+
+		if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+			continue;
+		load = (int)cpu_rq(cpu)->cfs.h_nr_running;
+		if (load < best_load) {
+			best_load = load;
+			best = cpu;
+		}
+	}
+
+	if (best < 0)
+		return -1;
+	/* big cluster congested -> don't force, leave the choice to CFS */
+	if (best_load >= READ_ONCE(y700_sa_max_big_load))
+		return -1;
+	/* staying where the task already was is preferable if equally loaded */
+	if (prev_cpu >= READ_ONCE(y700_sa_little_nr) && prev_cpu < max_cpu &&
+	    prev_load <= best_load)
+		return prev_cpu;
+	return best;
+}
+
+static void y700_sa_rvh_select_task_rq_fair(void *data, struct task_struct *p,
+					    int prev_cpu, int sd_flag,
+					    int wake_flags, int *new_cpu)
+{
+	int cpu;
+
+	if (!READ_ONCE(y700_sa_enable) || !READ_ONCE(y700_sa_place_mid))
+		return;
+	if (!p || !new_cpu)
+		return;
+	if (p->flags & PF_KTHREAD)
+		return;
+	if (p->policy != SCHED_NORMAL)
+		return;
+	if (!y700_sa_is_ux(p))
+		return;
+
+	atomic64_inc(&st_ux_rq);
+
+	cpu = y700_sa_pick_big_cpu(p, prev_cpu);
+	if (cpu < 0)
+		return;
+	if (cpu != *new_cpu) {
+		*new_cpu = cpu;
+		atomic64_inc(&st_ux_rq_moved);
+	}
+}
+
 /* ---- /proc/y700_sa ---- */
 
 static int y700_sa_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "y700_sa v0.1 (SCHED_ASSIST-like UX priority boost)\n");
-	seq_printf(m, "enable=%d wake_preempt=%d skip_little=%d little_nr=%d uid_min=%d\n",
-		   y700_sa_enable, y700_sa_wake_preempt, y700_sa_skip_little,
-		   y700_sa_little_nr, y700_sa_uid_min);
-	seq_printf(m, "hooks cpw=%d cmt=%d\n", ret_cpw, ret_cmt);
-	seq_printf(m, "stats ux_wake=%lld ux_preempt=%lld ux_nopreempt=%lld skip_mig=%lld\n",
+	seq_printf(m, "y700_sa v0.2 (SCHED_ASSIST-like UX priority + big-core placement)\n");
+	seq_printf(m, "enable=%d place_mid=%d wake_preempt=%d skip_little=%d little_nr=%d max_cpu=%d uid_min=%d\n",
+		   y700_sa_enable, y700_sa_place_mid, y700_sa_wake_preempt,
+		   y700_sa_skip_little, y700_sa_little_nr, y700_sa_max_cpu,
+		   y700_sa_uid_min);
+	seq_printf(m, "hooks strq=%d cpw=%d cmt=%d\n", ret_strq, ret_cpw, ret_cmt);
+	seq_printf(m, "stats ux_rq=%lld ux_rq_moved=%lld ux_wake=%lld ux_preempt=%lld ux_nopreempt=%lld skip_mig=%lld\n",
+		   (long long)atomic64_read(&st_ux_rq),
+		   (long long)atomic64_read(&st_ux_rq_moved),
 		   (long long)atomic64_read(&st_ux_wake),
 		   (long long)atomic64_read(&st_ux_preempt),
 		   (long long)atomic64_read(&st_ux_nopreempt),
@@ -162,17 +241,27 @@ static ssize_t y700_sa_proc_write(struct file *file, const char __user *buf,
 
 	if (sscanf(kbuf, "enable=%d", &val) == 1) {
 		y700_sa_enable = !!val;
-	} else if (sscanf(kbuf, "wake_preempt=%d", &val) == 1) {
-		y700_sa_wake_preempt = !!val;
+	} else if (sscanf(kbuf, "place_mid=%d", &val) == 1) {
+		y700_sa_place_mid = !!val;
 	} else if (sscanf(kbuf, "skip_little=%d", &val) == 1) {
 		y700_sa_skip_little = !!val;
 	} else if (sscanf(kbuf, "little_nr=%d", &val) == 1) {
 		if (val < 0)
 			val = 0;
 		y700_sa_little_nr = val;
+	} else if (sscanf(kbuf, "max_cpu=%d", &val) == 1) {
+		if (val < 1)
+			val = 1;
+		y700_sa_max_cpu = val;
+	} else if (sscanf(kbuf, "max_big_load=%d", &val) == 1) {
+		if (val < 1)
+			val = 1;
+		y700_sa_max_big_load = val;
 	} else if (sscanf(kbuf, "uid_min=%d", &val) == 1) {
 		y700_sa_uid_min = val;
 	} else if (!strcmp(kbuf, "reset_stats")) {
+		atomic64_set(&st_ux_rq, 0);
+		atomic64_set(&st_ux_rq_moved, 0);
 		atomic64_set(&st_ux_wake, 0);
 		atomic64_set(&st_ux_preempt, 0);
 		atomic64_set(&st_ux_nopreempt, 0);
@@ -195,6 +284,8 @@ static int __init y700_sa_init(void)
 {
 	struct proc_dir_entry *de;
 
+	ret_strq = register_trace_android_rvh_select_task_rq_fair(
+			y700_sa_rvh_select_task_rq_fair, NULL);
 	ret_cpw = register_trace_android_rvh_check_preempt_wakeup(
 			y700_sa_rvh_check_preempt_wakeup, NULL);
 	ret_cmt = register_trace_android_rvh_can_migrate_task(
@@ -204,9 +295,10 @@ static int __init y700_sa_init(void)
 	if (!de)
 		pr_warn("y700_sa: proc_create failed\n");
 
-	pr_info("y700_sa: loaded cpw=%d cmt=%d enable=%d wake_preempt=%d skip_little=%d little_nr=%d uid_min=%d\n",
-		ret_cpw, ret_cmt, y700_sa_enable, y700_sa_wake_preempt,
-		y700_sa_skip_little, y700_sa_little_nr, y700_sa_uid_min);
+	pr_info("y700_sa: loaded strq=%d cpw=%d cmt=%d enable=%d place_mid=%d wake_preempt=%d little_nr=%d max_cpu=%d uid_min=%d\n",
+		ret_strq, ret_cpw, ret_cmt, y700_sa_enable, y700_sa_place_mid,
+		y700_sa_wake_preempt, y700_sa_little_nr, y700_sa_max_cpu,
+		y700_sa_uid_min);
 	return 0;
 }
 
@@ -214,5 +306,5 @@ module_init(y700_sa_init);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("y700-kernel-ci");
-MODULE_DESCRIPTION("Y700 SCHED_ASSIST-like UX task priority boost via GKI restricted vendor hooks");
-MODULE_VERSION("0.1");
+MODULE_DESCRIPTION("Y700 SCHED_ASSIST-like UX priority boost + big-core placement via GKI restricted vendor hooks");
+MODULE_VERSION("0.2");
