@@ -51,7 +51,6 @@ static atomic64_t st_ux_wake = ATOMIC64_INIT(0);
 static atomic64_t st_ux_preempt = ATOMIC64_INIT(0);
 static atomic64_t st_ux_nopreempt = ATOMIC64_INIT(0);
 static atomic64_t st_skip_mig = ATOMIC64_INIT(0);
-static atomic64_t st_probe = ATOMIC64_INIT(0);
 
 static int ret_cpw = -EINVAL;
 static int ret_cmt = -EINVAL;
